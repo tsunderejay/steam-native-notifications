@@ -1,4 +1,8 @@
 node_modules/
-dist/
+.millennium/
+helper/target/
+*.star
 *.log
 .DS_Store
+.luarc.json
+.millennium/lsp/

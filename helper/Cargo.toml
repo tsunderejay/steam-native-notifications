@@ -1,0 +1,11 @@
+[package]
+name = "steam-native-notifications-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Local bridge: Steam CEF (plugin frontend) -> native desktop notification via notify-send"
+
+[dependencies]
+ureq = "3"
+
+[profile.release]
+opt-level = 2
