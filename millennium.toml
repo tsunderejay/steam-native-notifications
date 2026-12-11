@@ -2,8 +2,8 @@
 id = "com.jamie.steam-native-notifications"
 name = "Steam Native Notifications"
 version = "0.1.0"
-author = "jamie"
-description = "Forward Steam and Millennium notifications to native desktop notifications (notify-send) instead of Steam's in-client toasts."
+author = "tsunderejay"
+description = "Millennium plugin that replaces Steam's in-client toasts with native desktop notifications via D-Bus, for a consistent look on Omarchy and other Linux flavours."
 
 [backend]
 entry = "backend/main.lua"
