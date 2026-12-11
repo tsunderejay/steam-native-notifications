@@ -44,12 +44,25 @@ notifications. This project supplies one via [Millennium](https://steambrew.app)
 
 - Steam (Linux) with [Millennium](https://steambrew.app) 3.x (Starlight
   plugins)
-- A notification daemon implementing `org.freedesktop.Notifications`
-  (verified on Quickshell/Omarchy; mako/dunst/swaync should work — icon
-  repaint-on-replace and action support vary by daemon, see Limitations)
-- `gdbus` (glib2) — primary send path; `notify-send` (libnotify) as fallback
+- `notify-send` (libnotify) and a notification daemon implementing
+  `org.freedesktop.Notifications` — any such daemon should work; the
+  helper sends via D-Bus `Notify` (`gdbus`) with a `notify-send`
+  fallback, and the daemon renders the result (icon repaint-on-replace
+  and action support vary by daemon, see Limitations)
 - Rust (cargo) to build the helper; Node.js/npm to build the plugin
 - `systemd --user` for the helper service
+
+## Tested setup
+
+Developed and verified on my own machine — this is the setup the plugin
+was tested on, not a requirement (see [docs/design.md](docs/design.md)
+for the verification notes):
+
+- Omarchy 4.6.0-1 on Hyprland 0.57.2
+- Omarchy shell (Quickshell) as the `org.freedesktop.Notifications`
+  daemon, with `notify-send` 0.8.9 / `gdbus` for sending
+- Steam (Linux) with Millennium 3.7.0 (Starlight plugins); Steam build
+  1794536281 at verification time (2026-12-11)
 
 ## Install
 
@@ -120,7 +133,7 @@ Steam client (native)
        → D-Bus Notify (gdbus) or notify-send fallback
        → gdbus monitor thread opens action URLs via xdg-open
             ▼
-     Your notification daemon (e.g. Quickshell) renders natively
+     Your notification daemon renders natively
 ```
 
 Key points (full detail in [docs/design.md](docs/design.md)):
@@ -139,10 +152,11 @@ Key points (full detail in [docs/design.md](docs/design.md)):
 - **Images.** The image URL is sent to the helper, which caches it under
   `~/.cache/steam-native-notifications/icons/` (hash-named, size/type
   checked) and passes it as both the notification icon and the
-  `image-path` hint — some shells (Omarchy's) derive the displayed picture
-  from that hint and discard absolute-path icons. Uncached images get an
-  800 ms bounded wait; on timeout the Steam logo is used immediately and
-  the download finishes in the background to warm the cache. Concurrent
+  `image-path` hint — some notification daemons derive the displayed
+  picture from that hint and discard absolute-path icons. Uncached
+  images get an 800 ms bounded wait; on timeout the Steam logo is used
+  immediately and the download finishes in the background to warm the
+  cache. Concurrent
   downloads of the same image are coalesced into one fetch, failed
   downloads are suppressed for 10 minutes, and cache writes are atomic
   (temp file + rename).
@@ -242,9 +256,8 @@ See [AGENTS.md](AGENTS.md) for the command cheat-sheet.
   `~/.cache/steam-native-notifications/icons/` grows after notifications
   with art; some daemons derive the picture only from the `image-path`
   hint (supported here) or ignore file-path icons entirely.
-- **Click does nothing:** requires daemon `ActionInvoked` support
-  (verified on Quickshell). Helper binds the action only when Steam's
-  payload yielded a usable URL.
+- **Click does nothing:** requires daemon `ActionInvoked` support.
+  Helper binds the action only when Steam's payload yielded a usable URL.
 - **After a Steam update everything reverted to stock toasts:** the
   served-JS patch anchor probably stopped matching. Run `npm run dev` and
   look for missing `payload` handling / `unhandled payload` lines, then
@@ -292,5 +305,5 @@ MIT — see [LICENSE](LICENSE).
 
 ---
 
-Not affiliated with Valve, Millennium/SteamBrew, Omarchy, or Quickshell.
+Not affiliated with Valve or Millennium/SteamBrew.
 Uses undocumented Steam-internal APIs; may break on Steam client updates.
