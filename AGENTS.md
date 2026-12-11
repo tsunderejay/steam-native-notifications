@@ -24,5 +24,6 @@ Runtime logs: frontend/backend under `npm run dev`; Millennium core in
 `journalctl --user -u steam-native-notifications-helper`.
 
 Plugin settings page (Steam > Settings > ... or via Millennium QAM) has
-enable/suppress toggles and test buttons. Manual test hook in Steam
+suppress/forward toggles and test buttons (no on/off toggle: disabling
+the plugin in Millennium is the master switch). Manual test hook in Steam
 DevTools console: `window.__SNN__.testMillenniumToast()`.

@@ -23,8 +23,9 @@ import { useState } from 'react';
 
 const PREFIX = '[SNN]';
 
+// No master on/off toggle here: disabling the plugin in Millennium is the
+// switch (it unloads this frontend and the served-JS patch entirely).
 const state = {
-	enabled: true,
 	suppressInClient: true,
 	forwardMillenniumPayload: true,
 };
@@ -41,7 +42,6 @@ function savePersistedState() {
 		window.localStorage.setItem(
 			SETTINGS_KEY,
 			JSON.stringify({
-				enabled: state.enabled,
 				suppressInClient: state.suppressInClient,
 				forwardMillenniumPayload: state.forwardMillenniumPayload,
 			}),
@@ -61,11 +61,15 @@ function helperConsideredUp(): boolean {
 	return helperHealth !== 'down';
 }
 async function probeHelper() {
+	const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+	const timer = controller ? window.setTimeout(() => controller.abort(), 2000) : undefined;
 	try {
-		await fetch('http://127.0.0.1:18099/notify', { method: 'GET' });
-		helperHealth = 'up';
+		const resp = await fetch('http://127.0.0.1:18099/health', controller ? { signal: controller.signal } : undefined);
+		helperHealth = resp.ok ? 'up' : 'down';
 	} catch {
 		helperHealth = 'down';
+	} finally {
+		if (timer !== undefined) window.clearTimeout(timer);
 	}
 }
 
@@ -175,13 +179,22 @@ function controllerNameSync(index: any): string | undefined {
 
 const appDetailsCache = new Map<number, string>();
 const appDetailsInflight = new Set<number>();
+// Lookup failures are negative-cached briefly: once a lookup exhausts its
+// polling, re-kicking it on every notification (and holding finalizeText
+// open waiting for it) is wasted work; retry after the TTL instead.
+const APP_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const appDetailsFailedAt = new Map<number, number>();
+function appLookupSettled(appid: number): boolean {
+	const t = appDetailsFailedAt.get(appid);
+	return t !== undefined && Date.now() - t < APP_NEGATIVE_TTL_MS;
+}
 
 function nameFromDetails(d: any): string | undefined {
 	return d?.strDisplayName || d?.strName || d?.name || d?.display_name || d?.app_name || d?.data?.name || undefined;
 }
 
 function kickAppDetails(appid: number) {
-	if (appDetailsCache.has(appid) || appDetailsInflight.has(appid)) return;
+	if (appDetailsCache.has(appid) || appDetailsInflight.has(appid) || appLookupSettled(appid)) return;
 	appDetailsInflight.add(appid);
 	try {
 		const store: any = (window as any).appDetailsStore;
@@ -189,6 +202,7 @@ function kickAppDetails(appid: number) {
 			const name = nameFromDetails(store?.GetAppDetails?.(appid));
 			if (name) {
 				appDetailsCache.set(appid, String(name));
+				appDetailsFailedAt.delete(appid);
 				return true;
 			}
 			return false;
@@ -200,8 +214,14 @@ function kickAppDetails(appid: number) {
 		// Unowned/uncached app: ask the store to fetch details, then poll.
 		let attempts = 0;
 		const poll = () => {
-			if (tryGet() || attempts++ >= 20) appDetailsInflight.delete(appid);
-			else window.setTimeout(poll, 500);
+			if (tryGet()) {
+				appDetailsInflight.delete(appid);
+			} else if (attempts++ >= 20) {
+				appDetailsFailedAt.set(appid, Date.now());
+				appDetailsInflight.delete(appid);
+			} else {
+				window.setTimeout(poll, 500);
+			}
 		};
 		const req: any = store?.RequestAppDetails?.(appid);
 		if (req && typeof req.then === 'function') req.then(poll).catch(poll);
@@ -288,10 +308,15 @@ function L(key: string, fallback: string, ...args: any[]): string {
 
 const packageNameCache = new Map<string, string>();
 const packageInflight = new Set<string>();
+const packageFailedAt = new Map<string, number>();
+function packageLookupSettled(kind: 'pkg' | 'bundle', id: string): boolean {
+	const t = packageFailedAt.get(`${kind}:${id}`);
+	return t !== undefined && Date.now() - t < APP_NEGATIVE_TTL_MS;
+}
 
 function kickPackageLookup(kind: 'pkg' | 'bundle', id: string) {
 	const cacheKey = `${kind}:${id}`;
-	if (packageNameCache.has(cacheKey) || packageInflight.has(cacheKey)) return;
+	if (packageNameCache.has(cacheKey) || packageInflight.has(cacheKey) || packageLookupSettled(kind, id)) return;
 	packageInflight.add(cacheKey);
 	try {
 		const sc: any = (window as any).StoreItemCache;
@@ -307,6 +332,7 @@ function kickPackageLookup(kind: 'pkg' | 'bundle', id: string) {
 		};
 		if (nameOf()) {
 			packageNameCache.set(cacheKey, nameOf() as string);
+			packageFailedAt.delete(cacheKey);
 			packageInflight.delete(cacheKey);
 			return;
 		}
@@ -316,10 +342,12 @@ function kickPackageLookup(kind: 'pkg' | 'bundle', id: string) {
 			const name = nameOf();
 			if (name) {
 				packageNameCache.set(cacheKey, name);
+				packageFailedAt.delete(cacheKey);
 				packageInflight.delete(cacheKey);
 			} else if (attempts++ < 20) {
 				window.setTimeout(poll, 500);
 			} else {
+				packageFailedAt.set(cacheKey, Date.now());
 				packageInflight.delete(cacheKey);
 			}
 		};
@@ -379,7 +407,9 @@ function resolveTokensSync(text: string): { text: string; unresolved: boolean } 
 		})
 		.replace(/\{\{app:(\d+)\}\}/g, (_m, appid) => {
 			const name = appNameSync(Number(appid));
-			if (!name) unresolved = true;
+			// A recently-failed lookup is settled: waiting longer won't help,
+			// so finalizeText can send with the fallback instead of polling.
+			if (!name && !appLookupSettled(Number(appid))) unresolved = true;
 			return name ?? '';
 		})
 		.replace(/\{\{controller:([^}]+)\}\}/g, (_m, index) => {
@@ -389,7 +419,7 @@ function resolveTokensSync(text: string): { text: string; unresolved: boolean } 
 		})
 		.replace(/\{\{(pkg|bundle):([^}]+)\}\}/g, (_m, kind, id) => {
 			const name = packageNameSync(kind, String(id));
-			if (!name) unresolved = true;
+			if (!name && !packageLookupSettled(kind, String(id))) unresolved = true;
 			return name ?? '';
 		});
 	return { text: out, unresolved };
@@ -401,7 +431,10 @@ async function finalizeText(original: Extracted): Promise<Extracted> {
 	let image = resolveImageSync(original.image);
 	// Re-derive from the original tokens each round: resolveTokensSync
 	// substitutes fallbacks, so a resolved name only sticks via `original`.
-	for (let attempt = 0; attempt < 24; attempt++) {
+	// Bounded at ~2s: stores that haven't resolved by then use fallbacks
+	// (the background kickAppDetails/package polling still warms the cache
+	// for later notifications, and failures are negative-cached above).
+	for (let attempt = 0; attempt < 8; attempt++) {
 		const ot = resolveTokensSync(original.title);
 		const ob = resolveTokensSync(original.body);
 		title = ot.text;
@@ -1183,14 +1216,39 @@ async function forwardNative(title: string, body: string, via: string, id?: stri
 // realm, and each realm has its own JS state. localStorage is shared across
 // realms (same profile/origin), so claim the notification id there before
 // forwarding. The settle-and-recheck pattern resolves simultaneous claims.
+const FORWARD_CLAIM_TTL_MS = 24 * 3600 * 1000;
+let lastClaimSweep = 0;
+// Claim keys are written per notification id and only ever removed on a
+// failed forward otherwise; without a sweep they accumulate in localStorage
+// forever. Expired keys are pruned at most once an hour per realm (removing
+// the same key from several realms is harmless).
+function sweepForwardClaims() {
+	const now = Date.now();
+	if (now - lastClaimSweep < 3600 * 1000) return;
+	lastClaimSweep = now;
+	try {
+		const stale: string[] = [];
+		for (let i = 0; i < window.localStorage.length; i++) {
+			const key = window.localStorage.key(i);
+			if (!key?.startsWith('__snn_fwd_')) continue;
+			const ts = Number(window.localStorage.getItem(key)?.split(':')[1] ?? 0);
+			if (!ts || now - ts > FORWARD_CLAIM_TTL_MS) stale.push(key);
+		}
+		for (const key of stale) window.localStorage.removeItem(key);
+	} catch {
+		/* storage unavailable: nothing to sweep */
+	}
+}
+
 async function claimForward(id: string): Promise<boolean> {
+	sweepForwardClaims();
 	try {
 		const key = `__snn_fwd_${id}`;
 		const now = Date.now();
 		const prev = window.localStorage.getItem(key);
 		if (prev) {
 			const ts = Number(prev.split(':')[1] ?? 0);
-			if (now - ts < 24 * 3600 * 1000) return false;
+			if (now - ts < FORWARD_CLAIM_TTL_MS) return false;
 		}
 		const token = `${Math.random().toString(36).slice(2)}:${now}`;
 		window.localStorage.setItem(key, token);
@@ -1217,7 +1275,6 @@ function releaseForwardClaim(id: string) {
 function onPayload(settings: any, notif: any, change: any): boolean {
 	// change enum: New=0, Update=1, Remove=2 (Steam internal). Only New is forwarded.
 	if (change !== 0 && change !== '0') return false;
-	if (!state.enabled) return false;
 
 	const id = notifId(notif);
 	const millennium = extractMillennium(notif);
@@ -1230,8 +1287,13 @@ function onPayload(settings: any, notif: any, change: any): boolean {
 	}
 
 	void (async () => {
-		const final = await finalizeText(extracted);
-		if (id && !(await claimForward(id))) {
+		// Finalize and claim concurrently: the claim's settle delay overlaps
+		// name resolution instead of adding to it.
+		const [final, claimed] = await Promise.all([
+			finalizeText(extracted),
+			id ? claimForward(id) : Promise.resolve(true),
+		]);
+		if (id && !claimed) {
 			log('cross-realm dedupe skip', id);
 			return;
 		}
@@ -1263,6 +1325,16 @@ export const onProcessNotification = (settings: any, notif: any, change: any): b
 
 	async function runTypeTests() {
 		const myToken = ++typeTestToken;
+		await probeHelper();
+		if (!helperConsideredUp()) {
+			// Without suppression the hook returns false and Steam renders
+			// its own toast components against these synthetic plain-object
+			// payloads (which lack the protobuf accessors real notifications
+			// carry); they throw into Millennium's error boundary and error
+			// out the UI.
+			log('typeTests: helper daemon unreachable; fix it before running tests');
+			return;
+		}
 		const store: any = (window as any).NotificationStore;
 		if (!store?.ProcessNotification) {
 			log('typeTests: no NotificationStore.ProcessNotification');
@@ -1278,9 +1350,11 @@ export const onProcessNotification = (settings: any, notif: any, change: any): b
 			playSound: false,
 			eFeature: 0,
 			toastDurationMS: 5000,
-			fnTray: (g: any, tray: any[]) => {
-				tray.unshift({ eType: g.eType, notifications: [g] });
-			},
+			// No tray insertion: Steam's tray components render whatever is
+			// inserted and throw on synthetic payloads lacking real protobuf
+			// accessors / registered type data, erroring out the UI. The
+			// tests only need the hook's native forward, not tray entries.
+			fnTray: (_g: any, _tray: any[]) => {},
 			...extra,
 		});
 		const client = (eType: number, data: any, extra: any = {}) => ({
@@ -1447,6 +1521,12 @@ export const onProcessNotification = (settings: any, notif: any, change: any): b
 
 function boot() {
 	void probeHelper();
+	// Re-probe periodically so a helper that dies (or comes back) mid-session
+	// flips the suppression gate without waiting for the next notification
+	// to fail; otherwise the first notification after a helper death is
+	// suppressed on stale optimism and lost.
+	window.setInterval(() => void probeHelper(), 30000);
+	sweepForwardClaims();
 	log(
 		'frontend loaded',
 		`href=${window.location.href}`,
@@ -1472,7 +1552,6 @@ function boot() {
 				log('testMillenniumToast: no NotificationStore.ProcessNotification');
 				return;
 			}
-			let trayRef: any;
 			const group = {
 				nNotificationID: 990_000 + Math.floor(Math.random() * 1000),
 				bNewIndicator: true,
@@ -1489,10 +1568,9 @@ function boot() {
 				playSound: true,
 				eFeature: 0,
 				toastDurationMS: 5000,
-				fnTray: (g: any, tray: any[]) => {
-					trayRef = { eType: g.eType, notifications: [g] };
-					tray.unshift(trayRef);
-				},
+				// No tray insertion (see runTypeTests): synthetic payloads
+				// throw in Steam's tray components.
+				fnTray: (_g: any, _tray: any[]) => {},
 			};
 			store.ProcessNotification(settings, group, 0);
 			log('testMillenniumToast sent', group.nNotificationID);
@@ -1511,12 +1589,6 @@ function SettingsContent() {
 	);
 	return (
 		<div>
-			{row('Enabled', state.enabled ? 'on' : 'off', () => {
-				state.enabled = !state.enabled;
-				savePersistedState();
-				log('enabled =', state.enabled);
-				refresh();
-			})}
 			{row('Forward Millennium toasts from payload', state.forwardMillenniumPayload ? 'on' : 'off', () => {
 				state.forwardMillenniumPayload = !state.forwardMillenniumPayload;
 				savePersistedState();

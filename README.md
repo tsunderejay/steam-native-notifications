@@ -142,7 +142,10 @@ Key points (full detail in [docs/design.md](docs/design.md)):
   `image-path` hint — some shells (Omarchy's) derive the displayed picture
   from that hint and discard absolute-path icons. Uncached images get an
   800 ms bounded wait; on timeout the Steam logo is used immediately and
-  the download finishes in the background to warm the cache.
+  the download finishes in the background to warm the cache. Concurrent
+  downloads of the same image are coalesced into one fetch, failed
+  downloads are suppressed for 10 minutes, and cache writes are atomic
+  (temp file + rename).
 - **Dedupe.** Steam replays server notifications into every window realm;
   forwards are claimed by notification id in `localStorage` (24h window)
   so each notification pops exactly once.
@@ -155,11 +158,13 @@ Key points (full detail in [docs/design.md](docs/design.md)):
 ## Configuration
 
 There is no config file. Settings live in the plugin settings page and
-persist in Steam's `localStorage` (`__snn_settings_v1`) across restarts:
+persist in Steam's `localStorage` (`__snn_settings_v1`) across restarts.
+There is no in-plugin on/off switch: disabling the plugin in Millennium
+is the master switch (it unloads the frontend and the served-JS patch
+entirely, returning Steam to stock toasts):
 
 | Setting | Effect |
 |---|---|
-| Enabled | Master on/off for forwarding + suppression |
 | Forward Millennium toasts from payload | Millennium/plugin toasts (exact title/body) |
 | Suppress in-client toast (keep feed/sound) | Hide Steam popup for handled types |
 
@@ -168,7 +173,8 @@ Fixed constants (change requires editing source + rebuild):
 - Helper port: `18099` (`helper/src/main.rs`, and the fetch URL in
   `frontend/index.tsx`)
 - Icon cache: `$XDG_CACHE_HOME/steam-native-notifications/icons/`
-  (default `~/.cache/...`), 2 MiB per image, no eviction
+  (default `~/.cache/...`), 2 MiB per image, 50 MiB total cap with
+  oldest-first eviction; failed downloads are not retried for 10 minutes
 
 Service management:
 

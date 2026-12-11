@@ -53,7 +53,10 @@ gives a plugin a hook into that UI.
    Resolution is token-based (`{{friend:..}}`, `{{app:..}}`,
    `{{avatar:..}}`, `{{appimg:..}}`, `{{controller:..}}`, `{{pkg:..}}`/
    `{{bundle:..}}) and polled for up
-   to ~6s because stores may still be loading when the hook runs. Images:
+   to ~2s because stores may still be loading when the hook runs (app and
+   package lookups that exhaust their background polling are
+   negative-cached for 5 minutes, after which token resolution settles on
+   the fallback immediately instead of polling). Images:
    friend avatars (`persona.avatar_url_medium`), achievement `image_url`,
    and app headers (overview fields, else the verified CDN pattern
    `cdn.cloudflare.steamstatic.com/steam/apps/<appid>/header.jpg`) are
@@ -63,19 +66,31 @@ gives a plugin a hook into that UI.
    never render there). Cached images are used immediately; uncached
    ones get a bounded 800ms download wait before a single send (the
    download continues in the background to warm the cache on timeout).
+   Concurrent downloads of the same URL are coalesced to one fetch,
+   failures are negative-cached for 10 minutes (a dead URL otherwise costs
+   the bounded wait on every notification), cache files are written
+   atomically (temp + rename), and the cache is capped at 50 MiB with
+   oldest-first eviction.
    An earlier two-phase variant (send with the Steam logo, swap the icon
    in via `replaces_id`) was dropped: Quickshell accepts `replaces_id`
    without repainting the icon. Failures keep the Steam logo.
 5. **Cross-realm dedupe.** Steam replays server notifications into every
    window realm (each with its own JS state), so forwards are claimed in
    `localStorage` by notification id (settle-and-recheck, 24h window).
+   Expired claim keys are swept at most once an hour per realm (they would
+   otherwise accumulate forever), and the claim runs concurrently with
+   text finalization so its settle delay overlaps name resolution.
 6. **Transport.** `POST http://127.0.0.1:18099/notify` to the helper daemon
    (`helper/`, Rust binary run as a systemd user service; std-only HTTP
    plus `ureq`/rustls for image downloads). Sends go over D-Bus via
    `gdbus call ... Notifications.Notify` (falling back to `notify-send`),
    which carries urgency hints (critical for Steam `bCritical` types) and
    a `default` action when the extraction has a URL (friend profile, app
-   page, trade offers, help ticket, ...). A `gdbus monitor` thread watches
+   page, trade offers, help ticket, ...). Connections are HTTP/1.1
+   keep-alive (early errors that leave a body unread still close), and
+   `GET /health` backs the frontend's boot + 30s-periodic helper probe, so
+   the suppression gate tracks helper death/restart without waiting for
+   the next notification to fail. A `gdbus monitor` thread watches
    `ActionInvoked` and opens the URL with `xdg-open`. The Millennium
    backend RPC proved unusable here:
    every call failed with "failed to send RPC to child" (retested clean,
@@ -147,3 +162,9 @@ systemd journal (same sensitivity as notification-daemon history).
   icon (journal shows `icon=<path>`); unreachable/no image falls back to
   `icon=steam`. Bounded-wait send verified: uncached image arrives within
   the 800ms budget and the single send already carries the real icon.
+- Performance changes verified live: keep-alive serves two POSTs plus
+  `/health` on one connection; a slow-failing image URL costs 815ms on the
+  first POST and ~5ms once failure-cached; cache eviction removes oldest
+  files until under the 50 MiB cap; helper POST latency overall is ~4ms
+  median (no-image), which is why the `gdbus` subprocess send was kept
+  over a persistent D-Bus dependency.
